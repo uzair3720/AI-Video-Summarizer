@@ -2,7 +2,7 @@
 .venv/
 
 # Python cache files
-__pycache__/
+backend/__pycache__/
 *.pyc
 
 # Configuration file (to avoid committing sensitive information)
@@ -18,3 +18,4 @@ Thumbs.db
 
 # Debugging
 debug.log
+

@@ -21,10 +21,8 @@ from pydantic import BaseModel
 from ai_jobs import (
     create_media_clips,
     generate_content,
-    get_transcription_result,
-    start_transcription,
+    transcribe_local,
 )
-from s3 import get_s3_presigned_url, upload_to_s3
 from log import logger, save_debug_info
 from transcription_goal import TranscriptionGoal
 from utils import load_config
@@ -34,6 +32,7 @@ from utils import load_config
 # Global variables
 processing_status = None
 zip_file_path = None
+results_data = None
 config = load_config()
 
 # FastAPI app setup
@@ -80,6 +79,9 @@ def get_transcription_goal(goal: str = Form(...)) -> TranscriptionGoal:
         raise HTTPException(status_code=422, detail="Invalid transcription goal")
 
 def execute_ffmpeg_commands(commands):
+    if not commands.strip():
+        logger.info("No FFmpeg commands to execute")
+        return
     logger.debug(f"Executing FFmpeg commands: {commands}")
     for command in commands.split('&&'):
         logger.debug(f"Executing command: {command.strip()}")
@@ -87,22 +89,15 @@ def execute_ffmpeg_commands(commands):
     logger.info("All FFmpeg commands executed successfully")
 
 async def process_media(media_file: str, goal: TranscriptionGoal):
-    global processing_status
+    global processing_status, results_data
+    results_data = None
     try:
         update_processing_status("processing", 0, "Starting transcription process")
         logger.info(f"Processing started for {media_file} with goal {goal}")
 
         # Use asyncio.to_thread for potentially blocking operations
-        update_processing_status("processing", 10, "Uploading file to S3")
-        await asyncio.to_thread(upload_to_s3, media_file, config)
-
-        presigned_url = await asyncio.to_thread(get_s3_presigned_url, os.path.basename(media_file), config)
-        update_processing_status("processing", 20, "Generating presigned URL")
-
-        prediction = await asyncio.to_thread(start_transcription, presigned_url, config)
-        update_processing_status("processing", 30, "Starting transcription")
-
-        transcript = await asyncio.to_thread(get_transcription_result, prediction['urls']['get'], config)
+        update_processing_status("processing", 20, "Transcribing locally with faster-whisper")
+        transcript = await asyncio.to_thread(transcribe_local, media_file, config)
         update_processing_status("processing", 40, "Processing transcription")
 
         # Save transcription to file
@@ -115,22 +110,29 @@ async def process_media(media_file: str, goal: TranscriptionGoal):
                 f.write(f"{segment['start']} - {segment['end']}: {segment['text']}\n")
         logger.info(f"Transcription saved to {transcription_file}")
 
-        content = await asyncio.to_thread(generate_content, transcript, goal, config)
-        update_processing_status("processing", 60, f"Generating {goal.value.replace('_', ' ')}")
-
-        output_file = os.path.join(output_folder, f"{output_name}_{goal.value}.md")
-        with open(output_file, 'w') as f:
-            f.write(content)
+        all_goals = list(TranscriptionGoal)
+        content = ""
+        summaries = {}
+        for i, g in enumerate(all_goals):
+            update_processing_status(
+                "processing",
+                40 + int(30 * i / len(all_goals)),
+                f"Generating {g.value.replace('_', ' ')} ({i+1}/{len(all_goals)})",
+            )
+            g_content = await asyncio.to_thread(generate_content, transcript, g, config)
+            output_file = os.path.join(output_folder, f"{output_name}_{g.value}.md")
+            with open(output_file, 'w') as f:
+                f.write(g_content)
+            summaries[g.value] = g_content
+            if g == goal:
+                content = g_content
+        if not content:
+            content = g_content
+        transcript_text = "\n".join(s["text"] for s in transcript)
+        results_data = {"transcript": transcript_text, "summaries": summaries}
         update_processing_status("processing", 70, "Saving generated content")
 
-        ffmpeg_commands, topics, clips = await asyncio.to_thread(create_media_clips, transcript, content, media_file, output_folder, goal, config)
-        update_processing_status("processing", 80, "Creating media clips")
-
-        await asyncio.to_thread(save_debug_info, output_folder, content, topics, clips)
-        update_processing_status("processing", 90, "Saving debug information")
-
-        await asyncio.to_thread(execute_ffmpeg_commands, ffmpeg_commands)
-        update_processing_status("processing", 95, "Executing FFmpeg commands")
+        update_processing_status("processing", 90, "Skipping clip generation")
 
         zip_file_path = await asyncio.to_thread(create_zip_of_processed_files, output_folder)
         update_processing_status("processing", 98, "Creating download package")
@@ -154,17 +156,23 @@ async def process_media(media_file: str, goal: TranscriptionGoal):
 @app.post("/upload")
 async def upload_file(
     file: UploadFile = File(...),
-    goal: TranscriptionGoal = Depends(get_transcription_goal),
     background_tasks: BackgroundTasks = BackgroundTasks()
 ):
     global zip_file_path
     file_location = f"/tmp/{file.filename}"
     with open(file_location, "wb+") as file_object:
         file_object.write(await file.read())
-    
+
     update_processing_status("processing", 0, "Starting processing")
-    background_tasks.add_task(process_and_set_zip_path, file_location, goal)
+    background_tasks.add_task(process_and_set_zip_path, file_location, TranscriptionGoal.GENERAL_TRANSCRIPTION)
     return {"message": "File uploaded successfully. Processing started."}
+
+
+@app.get("/results")
+async def get_results():
+    if results_data is None:
+        return {"ready": False}
+    return {"ready": True, **results_data}
 
 async def process_and_set_zip_path(file_location: str, goal: TranscriptionGoal):
     global zip_file_path
